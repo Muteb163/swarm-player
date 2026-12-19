@@ -9,6 +9,7 @@ A web app (PWA) for streaming movies and series from torrents **you add yourself
 - **Resume playback** and a *Continue watching* row (series jump to the next episode when one is finished)
 - **Subtitles**: `.srt`/`.vtt` files inside the torrent load automatically, or load one from your phone
 - Installable: in Safari tap **Share → Add to Home Screen**
+- **Browse**: thousands of free public domain titles from the Internet Archive (classic films, classic TV series, cartoons, film noir, sci-fi, silent films), streamed over P2P with archive.org as web seed and direct play as fallback
 - Demo titles: Blender Foundation open movies (Creative Commons), via webtorrent.io
 
 ## Limits worth knowing

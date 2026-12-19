@@ -2,7 +2,7 @@
 // offline cache for the app shell so the installed PWA opens instantly.
 importScripts('./vendor/wt-sw.min.js')
 
-const CACHE = 'swarm-shell-v1'
+const CACHE = 'swarm-shell-v2'
 const SHELL = ['./', './index.html', './styles.css', './app.js', './vendor/webtorrent.min.js', './manifest.webmanifest', './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png']
 
 self.addEventListener('install', e => {

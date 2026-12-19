@@ -136,7 +136,12 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 
 @media (max-width: 520px) {
   .brand { font-size: 0; }
+  .topbar { gap: 8px; padding-left: 12px; padding-right: 12px; }
+  .tabs a { padding: 6px 8px; font-size: 14px; }
+  #addBtn { padding: 8px 11px; }
   .brand .logo { font-size: 20px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 10px; }
   .poster .ptitle { font-size: 13px; }
 }
+.searchbar input { width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 11px 14px; font-size: 16px; }
+.season-tabs { scrollbar-width: none; }

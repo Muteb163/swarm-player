@@ -105,7 +105,15 @@ if (!localStorage.getItem(SEEDED_KEY)) {
   store.saveLib(library)
   localStorage.setItem(SEEDED_KEY, '1')
 }
-const findItem = id => library.find(i => i.id === id)
+// Items opened from Browse but not saved to the library yet.
+const TEMP_KEY = 'swarm.browseItems.v1'
+const tempItems = (() => { try { return JSON.parse(localStorage.getItem(TEMP_KEY)) || {} } catch { return {} } })()
+function rememberTemp (item) {
+  tempItems[item.id] = item
+  const keys = Object.keys(tempItems); if (keys.length > 60) delete tempItems[keys[0]]
+  localStorage.setItem(TEMP_KEY, JSON.stringify(tempItems))
+}
+const findItem = id => library.find(i => i.id === id) || tempItems[id]
 const progKey = (itemId, epId) => epId ? `${itemId}:${epId}` : itemId
 function getProg (itemId, epId) { return store.prog()[progKey(itemId, epId)] }
 function setProg (itemId, epId, t, d) {
@@ -186,10 +194,10 @@ async function openTorrent (src, { deselect = true } = {}) {
     if (!existing.metadata && !existing.ready) await new Promise(r => existing.once('metadata', r))
     return existing
   }
-  let torrentId = src.magnet
+  let torrentId = src.magnet || src.torrentUrl
   if (src.torrent) torrentId = new Uint8Array(src.torrent)
-  else if (hash) {
-    const cached = await idb.get(hash)
+  else {
+    const cached = (hash && await idb.get(hash)) || (src.torrentUrl && await idb.get('url:' + src.torrentUrl))
     if (cached) torrentId = new Uint8Array(cached)
   }
   return new Promise((resolve, reject) => {
@@ -199,7 +207,10 @@ async function openTorrent (src, { deselect = true } = {}) {
     } catch (err) { return reject(err) }
     t.once('error', reject)
     t.once('metadata', () => {
-      if (t.torrentFile) idb.set(t.infoHash, t.torrentFile.buffer.slice(t.torrentFile.byteOffset, t.torrentFile.byteOffset + t.torrentFile.byteLength))
+      if (!t.torrentFile) return
+      const buf = t.torrentFile.buffer.slice(t.torrentFile.byteOffset, t.torrentFile.byteOffset + t.torrentFile.byteLength)
+      idb.set(t.infoHash, buf)
+      if (src.torrentUrl) idb.set('url:' + src.torrentUrl, buf)
     })
   })
 }
@@ -255,6 +266,8 @@ function route () {
   if (page === 'series' && a) return renderSeries(a)
   if (page === 'series') return renderGrid('series')
   if (page === 'watch') return renderPlayer(a, b)
+  if (page === 'browse') return renderBrowse(decodeURIComponent(a || ''), decodeURIComponent(b || ''))
+  if (page === 'ia' && a) return renderIAItem(decodeURIComponent(a))
   return renderHome()
 }
 window.addEventListener('hashchange', route)
@@ -311,8 +324,25 @@ function renderHome () {
     ${movies.length ? `<div class="rowscroll">${movies.map(m => itemCard(m, { progress: progressOf(m) })).join('')}</div>` : emptyBox('No movies yet.')}
     <h2>Series</h2>
     ${series.length ? `<div class="rowscroll">${series.map(s => itemCard(s)).join('')}</div>` : emptyBox('No series yet.')}
+    <h2>Free classics <a href="#/browse" class="muted small" style="font-weight:400">See all ›</a></h2>
+    <div class="rowscroll" id="homeIA"><div class="muted small">Loading…</div></div>
+    <h2>Classic TV <a href="#/browse/tv" class="muted small" style="font-weight:400">See all ›</a></h2>
+    <div class="rowscroll" id="homeTV"><div class="muted small">Loading…</div></div>
     <div class="note">Add your own torrents with <b>＋ Add</b>. Video streams while it downloads. In a browser, Swarm can only reach peers that support WebRTC (WebTorrent peers) or torrents that include a web seed. The demo titles are Blender Foundation open movies (Creative Commons).</div>
   `
+  fillHomeRow('#homeIA', 'films')
+  fillHomeRow('#homeTV', 'tv')
+}
+function iaCard (d) {
+  return `<a class="card" href="#/ia/${encodeURIComponent(d.identifier)}">
+    <div class="poster" style="background-image:url('${iaThumb(d.identifier)}'),linear-gradient(150deg,hsl(${hueFor(d.identifier)} 50% 35%),#111)"><span class="ptitle">${esc(iaTitle(d))}</span></div>
+    <div class="meta">${esc(iaYear(d) || ' ')}</div></a>`
+}
+async function fillHomeRow (sel, catId) {
+  try {
+    const { docs } = await iaSearch(IA_CATS.find(c => c.id === catId), '', 1)
+    const el = $(sel); if (el) el.innerHTML = docs.slice(0, 18).map(iaCard).join('')
+  } catch { const el = $(sel); if (el) el.innerHTML = '<div class="muted small">Offline: can\'t reach the Internet Archive.</div>' }
 }
 function progressOf (item) { const p = getProg(item.id); return p && p.d ? p.t / p.d : null }
 function emptyBox (msg) {
@@ -435,30 +465,86 @@ async function renderPlayer (itemId, epId) {
   }
   subSelect.onchange = applySub
 
+  // Shared video events (torrent or direct playback).
+  let fileExt = (src.file || src.direct || '').split('.').pop()
+  let usingDirect = false
+  const resume = getProg(item.id, ep?.id)
+  const applyResume = () => {
+    if (resume && !resume.done && resume.t > 5 && resume.t < video.duration - 10) {
+      video.currentTime = resume.t
+      toast(`Resuming at ${fmtTime(resume.t)}`)
+    }
+  }
+  video.addEventListener('loadedmetadata', () => applyResume())
+  video.addEventListener('playing', () => { overlay.hidden = true })
+  video.addEventListener('waiting', () => { overlay.hidden = false; overlayText.textContent = 'Buffering…' })
+  video.addEventListener('canplay', () => { overlay.hidden = true })
+  video.addEventListener('seeked', () => { if (video.readyState >= 3) overlay.hidden = true })
+  video.addEventListener('timeupdate', () => { if (!video.paused && video.readyState >= 3) overlay.hidden = true })
+  video.addEventListener('error', () => {
+    if (!video.getAttribute('src')) return
+    if (!usingDirect && src.direct) return playDirect('torrent stream failed')
+    overlay.hidden = false
+    overlayText.textContent = `This video can't play in this browser (${fileExt}). Try an MP4 file.`
+  })
+  video.addEventListener('pause', () => { if (video.currentTime > 0 && video.duration) setProg(item.id, ep?.id, video.currentTime, video.duration) })
+  video.addEventListener('ended', () => {
+    setProg(item.id, ep?.id, video.duration, video.duration)
+    if (nextEp) { toast('Up next…'); setTimeout(() => { if (alive) location.hash = `#/watch/${item.id}/${nextEp.id}` }, 2500) }
+  })
+  saveTimer = setInterval(() => {
+    if (!video.paused && video.duration) setProg(item.id, ep?.id, video.currentTime, video.duration)
+  }, 5000)
+
+  // Fallback for Browse titles: play the same file over plain HTTPS from the archive.
+  let activeTorrent = null
+  function playDirect (reason) {
+    if (!alive || usingDirect || !src.direct) return
+    usingDirect = true
+    clearInterval(statTimer)
+    if (activeTorrent) { activeTorrent.files.forEach(f => f.deselect()); activeTorrent.pause() }
+    toast(`No peers yet, so playing directly from the Internet Archive (${reason}).`, 5000)
+    stats.innerHTML = '<span>Direct stream from archive.org</span>'
+    dlbar.parentElement.hidden = true
+    overlay.hidden = false; overlayText.textContent = 'Buffering…'
+    video.src = src.direct
+    video.play().catch(() => { overlay.hidden = true })
+  }
+  if (src.direct) {
+    const db = document.createElement('button')
+    db.className = 'btn small'; db.textContent = 'Play directly'
+    db.onclick = () => playDirect('you chose direct play')
+    $('.controls').appendChild(db)
+  }
+
   try {
     overlayText.textContent = 'Starting streaming engine…'
     await ensureServer()
     if (!alive) return
-    overlayText.textContent = 'Fetching torrent info from peers…'
-    const torrent = await openTorrent(src)
-    if (!alive) return
+    overlayText.textContent = 'Fetching torrent info…'
+    const metaTimeout = new Promise((_, rej) => setTimeout(() => rej(new Error('no torrent info after 20s')), src.direct ? 20000 : 1e9))
+    const torrent = await Promise.race([openTorrent(src), metaTimeout])
+    activeTorrent = torrent
+    if (!alive || usingDirect) return
     focusTorrent(torrent)
 
     // Remember the torrent's infoHash so we can find cached metadata later.
     if (!src.infoHash) { src.infoHash = torrent.infoHash; store.saveLib(library) }
 
-    let file = src.file ? torrent.files.find(f => f.path === src.file) : null
+    let file = src.file ? torrent.files.find(f => f.path === src.file || f.name === src.file.split('/').pop()) : null
+    if (!file && src.direct) throw new Error('file not in torrent')
     if (!file) file = pickMainVideo(torrent.files)
     if (!file) throw new Error('No video file found in this torrent.')
+    fileExt = file.name.split('.').pop()
 
     // Let the user switch file if the torrent has several videos (for movies).
     const videos = torrent.files.filter(f => VIDEO_RE.test(f.name))
-    if (videos.length > 1 && item.kind === 'movie') {
+    if (videos.length > 1 && item.kind === 'movie' && !src.direct) {
       const fs = $('#fileSelect'); fs.hidden = false
       videos.forEach(v => fs.add(new Option(`${v.name} (${fmtBytes(v.length)})`, v.path, false, v === file)))
       fs.onchange = () => { item.src.file = fs.value; store.saveLib(library); route() }
     }
-    if (!PLAYABLE_RE.test(file.name)) toast(`${file.name.split('.').pop().toUpperCase()} files may not play in this browser. MP4 works best on iPhone.`, 6000)
+    if (!PLAYABLE_RE.test(file.name)) toast(`${fileExt.toUpperCase()} files may not play in this browser. MP4 works best on iPhone.`, 6000)
 
     file.select()
     // Torrent subtitles: fetch small files right away.
@@ -473,35 +559,11 @@ async function renderPlayer (itemId, epId) {
       }).catch(console.error)
     }
 
-    const resume = getProg(item.id, ep?.id)
-    video.addEventListener('loadedmetadata', () => {
-      if (resume && !resume.done && resume.t > 5 && resume.t < video.duration - 10) {
-        video.currentTime = resume.t
-        toast(`Resuming at ${fmtTime(resume.t)}`)
-      }
-    }, { once: true })
-    video.addEventListener('playing', () => { overlay.hidden = true })
-    video.addEventListener('waiting', () => { overlay.hidden = false; overlayText.textContent = 'Buffering…' })
-    video.addEventListener('canplay', () => { overlay.hidden = true })
-    video.addEventListener('seeked', () => { if (video.readyState >= 3) overlay.hidden = true })
-    video.addEventListener('timeupdate', () => { if (!video.paused && video.readyState >= 3) overlay.hidden = true })
-    video.addEventListener('error', () => {
-      overlay.hidden = false
-      overlayText.textContent = `This video can't play in this browser (${file.name.split('.').pop()}). Try an MP4 file.`
-    })
-    video.addEventListener('pause', () => { if (video.currentTime > 0 && video.duration) setProg(item.id, ep?.id, video.currentTime, video.duration) })
-    video.addEventListener('ended', () => {
-      setProg(item.id, ep?.id, video.duration, video.duration)
-      if (nextEp) { toast('Up next…'); setTimeout(() => { if (alive) location.hash = `#/watch/${item.id}/${nextEp.id}` }, 2500) }
-    })
-    saveTimer = setInterval(() => {
-      if (!video.paused && video.duration) setProg(item.id, ep?.id, video.currentTime, video.duration)
-    }, 5000)
-
     overlayText.textContent = 'Buffering…'
     file.streamTo(video)
     video.play().catch(() => { overlay.hidden = true }) // autoplay may be blocked; controls are there
 
+    const started = Date.now()
     const updateStats = () => {
       const pct = file.progress * 100
       dlbar.style.width = pct.toFixed(1) + '%'
@@ -509,14 +571,192 @@ async function renderPlayer (itemId, epId) {
         <span>↓ ${fmtBytes(torrent.downloadSpeed)}/s</span><span>↑ ${fmtBytes(torrent.uploadSpeed)}/s</span>
         <span>${torrent.numPeers} peer${torrent.numPeers === 1 ? '' : 's'}</span>`
       if (!overlay.hidden && torrent.numPeers === 0 && file.progress === 0) overlayText.textContent = 'Waiting for peers… (browsers can only connect to WebRTC peers and web seeds)'
+      // Browse titles: if nothing has arrived after 15s, switch to direct play.
+      if (src.direct && video.readyState < 2 && Date.now() - started > 15000 && torrent.downloadSpeed < 50000) playDirect('torrent too slow')
     }
     updateStats(); statTimer = setInterval(updateStats, 1000)
   } catch (err) {
     console.error(err)
     if (!alive) return
+    if (src.direct) return playDirect(err.message || 'torrent unavailable')
     overlay.hidden = false
     overlayText.textContent = 'Could not start: ' + (err.message || err)
   }
+}
+
+// ---------- Browse: free, legal titles from the Internet Archive ----------
+// Curated public domain / openly licensed collections. Each archive.org item
+// ships a .torrent with HTTP web seeds, so it streams over WebTorrent, with
+// direct HTTPS playback as a fallback.
+const IA = 'https://archive.org'
+const OLD_OR_OPEN = '(licenseurl:(*publicdomain* OR *creativecommons*) OR year:[1900 TO 1965])'
+const IA_CATS = [
+  { id: 'films', label: 'Classic films', q: 'collection:(feature_films)' },
+  { id: 'tv', label: 'Classic TV', q: `collection:(classic_tv) AND ${OLD_OR_OPEN}`, series: true },
+  { id: 'cartoons', label: 'Cartoons', q: 'collection:(classic_cartoons)' },
+  { id: 'noir', label: 'Film noir', q: 'collection:(Film_Noir)' },
+  { id: 'scifi', label: 'Sci-fi & horror', q: 'collection:(SciFi_Horror)' },
+  { id: 'comedy', label: 'Comedy', q: 'collection:(comedy_films)' },
+  { id: 'silent', label: 'Silent films', q: 'collection:(silent_films)' }
+]
+const iaThumb = id => `${IA}/services/img/${encodeURIComponent(id)}`
+const iaCache = new Map()
+async function iaJSON (url) {
+  if (iaCache.has(url)) return iaCache.get(url)
+  const res = await fetch(url)
+  if (!res.ok) throw new Error(`archive.org answered ${res.status}`)
+  const data = await res.json()
+  iaCache.set(url, data)
+  return data
+}
+async function iaSearch (cat, query, page) {
+  let q = `(${cat.q}) AND mediatype:(movies)`
+  if (query) q = `(${query.replace(/[():"]/g, ' ')}) AND ${q}`
+  const params = new URLSearchParams({ q, rows: '36', page: String(page), output: 'json' })
+  ;['identifier', 'title', 'year', 'downloads'].forEach(f => params.append('fl[]', f))
+  if (!query) params.append('sort[]', 'downloads desc')
+  const data = await iaJSON(`${IA}/advancedsearch.php?${params}`)
+  return { docs: data.response?.docs || [], total: data.response?.numFound || 0 }
+}
+const iaTitle = d => Array.isArray(d.title) ? d.title[0] : (d.title || d.identifier)
+const iaYear = d => String(Array.isArray(d.year) ? d.year[0] : (d.year || '')).slice(0, 4)
+
+function renderBrowse (catId, query) {
+  const cat = IA_CATS.find(c => c.id === catId) || IA_CATS[0]
+  view.innerHTML = `
+    <h1>Browse</h1>
+    <form id="browseSearch" class="searchbar">
+      <input type="search" id="browseQ" placeholder="Search ${esc(cat.label.toLowerCase())}…" value="${esc(query)}" enterkeyhint="search">
+    </form>
+    <div class="season-tabs">${IA_CATS.map(c => `<button data-c="${c.id}" class="${c === cat ? 'active' : ''}">${esc(c.label)}</button>`).join('')}</div>
+    <div id="browseGrid" class="grid"></div>
+    <div class="row" style="justify-content:center"><button class="btn" id="moreBtn" hidden>Load more</button></div>
+    <p class="muted small" id="browseStatus">Loading…</p>
+    <div class="note">Free public domain and openly licensed titles from the <a href="https://archive.org" target="_blank" rel="noopener"><u>Internet Archive</u></a>. They stream over P2P with the archive's servers as web seeds, and fall back to direct play if needed.</div>`
+  view.querySelectorAll('.season-tabs button').forEach(b => b.onclick = () => { location.hash = `#/browse/${b.dataset.c}` })
+  $('#browseSearch').onsubmit = e => {
+    e.preventDefault()
+    location.hash = `#/browse/${cat.id}/${encodeURIComponent($('#browseQ').value.trim())}`
+  }
+  let page = 1; let shown = 0; let alive = true
+  cleanup = () => { alive = false }
+  const load = async () => {
+    $('#moreBtn').hidden = true
+    $('#browseStatus').textContent = 'Loading…'
+    try {
+      const { docs, total } = await iaSearch(cat, query, page)
+      if (!alive) return
+      shown += docs.length
+      $('#browseGrid').insertAdjacentHTML('beforeend', docs.map(d => `
+        <a class="card" href="#/ia/${encodeURIComponent(d.identifier)}">
+          <div class="poster" style="background-image:url('${iaThumb(d.identifier)}'),linear-gradient(150deg,hsl(${hueFor(d.identifier)} 50% 35%),#111)">
+            <span class="ptitle">${esc(iaTitle(d))}</span>
+          </div>
+          <div class="meta">${esc([iaYear(d), d.downloads ? `${Number(d.downloads).toLocaleString()} views` : ''].filter(Boolean).join(' · ') || ' ')}</div>
+        </a>`).join(''))
+      $('#browseStatus').textContent = shown ? `${shown.toLocaleString()} of ${total.toLocaleString()} titles` : 'No titles found.'
+      $('#moreBtn').hidden = shown >= total
+    } catch (err) {
+      if (alive) $('#browseStatus').textContent = 'Could not reach the Internet Archive: ' + err.message
+    }
+  }
+  $('#moreBtn').onclick = () => { page++; load() }
+  load()
+}
+
+// Pick the playable video files of an archive.org item, one per title
+// (items often hold the same video in several formats).
+const IA_FORMAT_RANK = ['h.264', 'h.264 ia', 'mpeg4', '512kb mpeg4', 'h.264 hd']
+function iaVideos (files) {
+  const vids = files.filter(f => /\.(mp4|m4v)$/i.test(f.name) && !/thumb|sample|trailer/i.test(f.name))
+  const groups = new Map()
+  for (const f of vids) {
+    const key = f.name.replace(/\.[^.]+$/, '').replace(/[._-]?(512kb|h264|ia|hd|720p|1080p|480p)$/i, '').toLowerCase()
+    const rank = r => { const i = IA_FORMAT_RANK.indexOf(String(r.format || '').toLowerCase()); return i < 0 ? 9 : i }
+    const cur = groups.get(key)
+    if (!cur || rank(f) < rank(cur)) groups.set(key, f)
+  }
+  return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+}
+
+async function renderIAItem (identifier) {
+  view.innerHTML = '<p class="muted">Loading…</p>'
+  let alive = true
+  cleanup = () => { alive = false }
+  try {
+    const data = await iaJSON(`${IA}/metadata/${encodeURIComponent(identifier)}`)
+    if (!alive) return
+    if (!data.files) throw new Error('This title is not available.')
+    const md = data.metadata || {}
+    const title = (Array.isArray(md.title) ? md.title[0] : md.title) || identifier
+    const year = String(md.year || md.date || '').slice(0, 4)
+    const desc = String(Array.isArray(md.description) ? md.description[0] : (md.description || '')).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+    const vids = iaVideos(data.files)
+    const torrentFile = data.files.find(f => /_archive\.torrent$/.test(f.name))
+    const subsInItem = data.files.filter(f => SUB_RE.test(f.name)).length
+    const torrentUrl = torrentFile ? `${IA}/download/${encodeURIComponent(identifier)}/${encodeURIComponent(torrentFile.name)}` : null
+    const srcFor = f => ({
+      torrentUrl,
+      file: `${identifier}/${f.name}`,
+      direct: `${IA}/download/${encodeURIComponent(identifier)}/${f.name.split('/').map(encodeURIComponent).join('/')}`
+    })
+    const id = 'ia-' + identifier
+    const isSeries = vids.length > 1
+    const build = () => {
+      const base = { id, title, year, poster: iaThumb(identifier), addedAt: Date.now(), source: 'archive.org', iaId: identifier }
+      if (!isSeries) return { ...base, kind: 'movie', src: srcFor(vids[0]) }
+      let n = 0
+      return {
+        ...base,
+        kind: 'series',
+        episodes: vids.map(f => {
+          const pe = parseEpisode(f.name) || { s: 1, e: ++n }
+          if (pe.e > n) n = pe.e
+          return { id: 'e' + hueFor(f.name) + '-' + pe.s + '-' + pe.e, s: pe.s, e: pe.e, title: cleanEpisodeTitle(f.name, title), src: srcFor(f) }
+        })
+      }
+    }
+    const inLib = library.some(i => i.id === id)
+    view.innerHTML = `
+      <div class="series-head">
+        <div class="poster" style="background-image:url('${iaThumb(identifier)}')"></div>
+        <div><h1>${esc(title)}</h1>
+          <div class="muted">${esc([year, isSeries ? `${vids.length} videos` : '', subsInItem ? 'subtitles' : ''].filter(Boolean).join(' · '))}</div>
+          <div class="controls">
+            ${vids.length ? `<button class="btn primary" id="iaPlay">▶ Play${isSeries ? ' first' : ''}</button>` : ''}
+            ${vids.length ? `<button class="btn" id="iaSave" ${inLib ? 'disabled' : ''}>${inLib ? '✓ In library' : '＋ Library'}</button>` : ''}
+          </div>
+        </div>
+      </div>
+      ${vids.length ? '' : '<p class="muted">No MP4 video in this item, so it can\'t play here.</p>'}
+      <p class="muted small" style="white-space:pre-line">${esc(desc.slice(0, 600))}${desc.length > 600 ? '…' : ''}</p>
+      ${isSeries ? `<h2>Videos</h2><div id="iaEps"></div>` : ''}
+      <p class="small"><a class="muted" href="https://archive.org/details/${encodeURIComponent(identifier)}" target="_blank" rel="noopener"><u>View on archive.org</u></a></p>`
+    if (!vids.length) return
+    const item = build()
+    if (isSeries) {
+      $('#iaEps').innerHTML = sortedEpisodes(item).map(ep => `<a class="ep" href="#/watch/${item.id}/${ep.id}">
+        <div class="num">${ep.e}</div><div class="info"><div class="t">${esc(ep.title)}</div><div class="muted small">S${ep.s} E${ep.e}</div></div></a>`).join('')
+      $('#iaEps').onclick = () => { if (!library.some(i => i.id === id)) rememberTemp(item) }
+    }
+    $('#iaPlay').onclick = () => {
+      if (!library.some(i => i.id === id)) rememberTemp(item)
+      location.hash = isSeries ? `#/watch/${item.id}/${sortedEpisodes(item)[0].id}` : `#/watch/${item.id}`
+    }
+    $('#iaSave').onclick = () => {
+      if (library.some(i => i.id === id)) return
+      library.push(item); store.saveLib(library)
+      $('#iaSave').textContent = '✓ In library'; $('#iaSave').disabled = true
+      toast('Added to library')
+    }
+  } catch (err) {
+    if (alive) view.innerHTML = `<p class="muted">Could not load this title: ${esc(err.message)}</p>`
+  }
+}
+function cleanEpisodeTitle (fileName, showTitle) {
+  let t = fileName.replace(/\.[^.]+$/, '').replace(/[._]+/g, ' ').replace(/\b(512kb|h264|ia)\b/gi, '').trim()
+  t = t.replace(/^.*?\bS\d{1,2}\s?E\d{1,3}\b\s*-?\s*/i, '') || t
+  return t || showTitle
 }
 
 // ---------- add dialog ----------
